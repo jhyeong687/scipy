@@ -9,7 +9,6 @@ from scipy._lib._array_api import (
 from scipy.ndimage import convolve1d
 
 from scipy.signal import savgol_coeffs, savgol_filter
-from scipy.signal._savitzky_golay import _polyder
 
 skip_xp_backends = pytest.mark.skip_xp_backends
 xfail_xp_backends = pytest.mark.xfail_xp_backends
@@ -25,36 +24,6 @@ def device(xp):
     # actively covers its `device` kwarg and, on the meta leak-check lane (where
     # test arrays are cpu-pinned), fails if any internal creation drops `device=`.
     return xp_device(xp.asarray(0.))
-
-
-def check_polyder(p, m, expected, xp):
-    dp = _polyder(p, m, xp=xp)
-    xp_assert_equal(dp, expected)
-
-
-@pytest.mark.uses_xp_capabilities(False, reason="private")
-def test_polyder(xp):
-    cases = [
-        ([5], 0, [5]),
-        ([5], 1, [0]),
-        ([3, 2, 1], 0, [3, 2, 1]),
-        ([3, 2, 1], 1, [6, 2]),
-        ([3, 2, 1], 2, [6]),
-        ([3, 2, 1], 3, [0]),
-        ([[3, 2, 1], [5, 6, 7]], 0, [[3, 2, 1], [5, 6, 7]]),
-        ([[3, 2, 1], [5, 6, 7]], 1, [[6, 2], [10, 6]]),
-        ([[3, 2, 1], [5, 6, 7]], 2, [[6], [10]]),
-        ([[3, 2, 1], [5, 6, 7]], 3, [[0], [0]]),
-    ]
-    for p, m, expected in cases:
-        pp = xp.asarray(p)
-        ee = xp.asarray(expected)
-        check_polyder(
-            pp.T if pp.ndim == 2 else pp,
-            m,
-            ee.T if ee.ndim ==2 else ee,
-            xp
-        )
 
 
 #--------------------------------------------------------------------
@@ -374,6 +343,24 @@ def test_sg_filter_interp_edges(xp):
     y2 = savgol_filter(x, window_length, 3, axis=0, mode='interp',
                        deriv=2, delta=delta)
     xp_assert_close(y2, d2x, atol=1e-12)
+
+
+@pytest.mark.parametrize("deriv", [0, 1, 2])
+@make_xp_test_case(savgol_filter)
+def test_sg_filter_high_order_edges(deriv, xp):
+    # A polynomial of degree 20 should also be reproduced at the edges.
+    x = xp.linspace(-1., 1., 101, dtype=xp.float64)
+    result = savgol_filter(x**20, 101, 20, deriv=deriv, delta=0.5)
+    factor = [1., 20., 380.][deriv] * (0.02 / 0.5)**deriv
+    expected = factor * x**(20 - deriv)
+    xp_assert_close(result, expected, rtol=1e-10, atol=1e-11)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@make_xp_test_case(savgol_filter)
+def test_sg_filter_full_degree(dtype, xp):
+    x = xp.arange(105, dtype=getattr(xp, dtype)) % 7
+    xp_assert_equal(savgol_filter(x, 101, 100), x)
 
 
 @make_xp_test_case(savgol_filter)

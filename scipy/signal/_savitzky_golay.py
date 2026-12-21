@@ -1,4 +1,7 @@
 import math
+import warnings
+
+from numpy.exceptions import RankWarning
 
 from scipy._lib._array_api import (array_namespace, xp_compat_namespace,
                                    xp_swapaxes, xp_device)
@@ -6,7 +9,6 @@ import scipy._external.array_api_extra as xpx
 
 from scipy.ndimage import convolve1d
 from scipy.signal import _polyutils as _pu
-from ._arraytools import axis_slice
 
 
 def _legendre_derivatives(x, degree, d, initial):
@@ -20,6 +22,15 @@ def _legendre_derivatives(x, degree, d, initial):
     for k in range(d, degree):
         values.append(((2*k + 1)*x*values[-1] - (k + d)*values[-2]) / (k + 1 - d))
     return values[1:]
+
+
+def _legendre_window(window_length, polyorder, *, xp, device):
+    """Return the scaled grid, its scale and the Legendre design matrix."""
+    center = (window_length - 1) / 2
+    scale = max(center, 1.)
+    x = (xp.arange(window_length, dtype=xp.float64, device=device) - center) / scale
+    basis = _legendre_derivatives(x, polyorder, 0, xp.ones_like(x))
+    return x, scale, xp.stack(basis)
 
 
 def savgol_coeffs(window_length, polyorder, deriv=0, delta=1.0, pos=None,
@@ -154,11 +165,9 @@ def savgol_coeffs(window_length, polyorder, deriv=0, delta=1.0, pos=None,
 
     # The same polynomial space can be represented by Legendre polynomials
     # on [-1, 1]. This avoids the ill-conditioned powers of sample offsets.
-    scale = max(center, 1.)
-    x = (xp.arange(window_length, dtype=xp.float64, device=device) - center) / scale
+    _, scale, A = _legendre_window(window_length, polyorder, xp=xp, device=device)
     if use == "conv":
-        x = xp.flip(x)
-    A = xp.stack(_legendre_derivatives(x, polyorder, 0, xp.ones_like(x)))
+        A = xp.flip(A, axis=1)
 
     # Reproduce the requested derivative at pos for each row. The d-th
     # derivative of P_d is (2d-1)!!, with a factor 1/scale per derivative
@@ -179,102 +188,50 @@ def savgol_coeffs(window_length, polyorder, deriv=0, delta=1.0, pos=None,
     return coeffs
 
 
-def _polyder(p, m, *, xp):
-    """Differentiate polynomials represented with coefficients.
-
-    p must be a 1-D or 2-D array.  In the 2-D case, each column gives
-    the coefficients of a polynomial; the first row holds the coefficients
-    associated with the highest power. m must be a nonnegative integer.
-    (numpy.polyder doesn't handle the 2-D case.)
-    """
-
-    if m == 0:
-        result = p
-    else:
-        n = p.shape[0]
-        if n <= m:
-            result = xp.zeros_like(p[:1, ...])
-        else:
-            dp = xp.asarray(p[:-m, ...], copy=True)
-            for k in range(m):
-                rng = xp.arange(
-                    n - k - 1, m - k - 1, -1, dtype=p.dtype, device=xp_device(p)
-                )
-                dp *= xp.reshape(rng, (n - m,) + (1,) * (p.ndim - 1))
-            result = dp
-    return result
-
-
-def _fit_edge(x, window_start, window_stop, interp_start, interp_stop,
-              axis, polyorder, deriv, delta, y):
-    """
-    Given an N-d array `x` and the specification of a slice of `x` from
-    `window_start` to `window_stop` along `axis`, create an interpolating
-    polynomial of each 1-D slice, and evaluate that polynomial in the slice
-    from `interp_start` to `interp_stop`. Put the result into the
-    corresponding slice of `y`.
-    """
-    xp = array_namespace(x)
-
-    # Get the edge into a (window_length, -1) array.
-    x_edge = axis_slice(x, start=window_start, stop=window_stop, axis=axis)
-    if axis == 0 or axis == -x.ndim:
-        xx_edge = x_edge
-        swapped = False
-    else:
-        xx_edge = xp_swapaxes(x_edge, axis, 0, xp)
-        swapped = True
-    xx_edge = xp.reshape(xx_edge, (xx_edge.shape[0], -1))
-
-    # Fit the edges.  poly_coeffs has shape (polyorder + 1, -1),
-    # where '-1' is the same as in xx_edge.
-    poly_coeffs = _pu.polyfit(
-        xp.arange(
-            0, window_stop - window_start, dtype=x.dtype, device=xp_device(x)
-        ), xx_edge, polyorder, xp=xp
-    )
-
-    if deriv > 0:
-        poly_coeffs = _polyder(poly_coeffs, deriv, xp=xp)
-
-    # Compute the interpolated values for the edge.
-    i = xp.arange(
-        interp_start - window_start, interp_stop - window_start,
-        dtype=poly_coeffs.dtype, device=xp_device(poly_coeffs)
-    )
-    values = _pu.polyval(poly_coeffs, xp.reshape(i, (-1, 1)), xp=xp) / (delta ** deriv)
-
-    # Now put the values into the appropriate slice of y.
-    # First reshape values to match y.
-    shp = list(y.shape)
-    shp[0], shp[axis] = shp[axis], shp[0]
-    values = xp.reshape(values, (interp_stop - interp_start, *shp[1:]))
-    if swapped:
-        values = xp_swapaxes(values, 0, axis, xp)
-    # Get a view of the data to be replaced by values.
-    y_slice = [slice(None)] * y.ndim
-    y_slice[axis] = slice(interp_start, interp_stop)
-    y = xpx.at(y, tuple(y_slice)).set(values)
-
-    return y
-
-
-
 def _fit_edges_polyfit(x, window_length, polyorder, deriv, delta, axis, y):
-    """
-    Use polynomial interpolation of x at the low and high ends of the axis
-    to fill in the halflen values in y.
+    """Fit both edge windows in the same basis as the interior filter."""
+    xp = array_namespace(x)
+    half = window_length // 2
+    if not half or deriv > polyorder:
+        return y
 
-    This function just calls _fit_edge twice, once for each end of the axis.
-    """
-    halflen = window_length // 2
-    y = _fit_edge(x, 0, window_length, 0, halflen, axis,
-              polyorder, deriv, delta, y)
-    n = x.shape[axis]
-    y = _fit_edge(x, n - window_length, n, n - halflen, n, axis,
-              polyorder, deriv, delta, y)
+    # Put the sample axis first and solve for both windows at once.
+    xx = xp_swapaxes(x, axis, 0, xp)
+    if deriv == 0 and polyorder == window_length - 1:
+        left, right = xx[:half, ...], xx[-half:, ...]
+    else:
+        first = xp.reshape(xx[:window_length, ...], (window_length, -1))
+        last = xp.reshape(xx[-window_length:, ...], (window_length, -1))
+        data = xp.concat((first, last), axis=1)
 
-    return y
+        t, scale, basis = _legendre_window(window_length, polyorder, xp=xp,
+                                           device=xp_device(x))
+        A = basis.T
+        rcond = window_length * xp.finfo(t.dtype).eps
+        coeffs, _, rank, _ = _pu._lstsq(A, data, rcond=rcond, xp=xp)
+        if rank != polyorder + 1:
+            msg = "Polyfit may be poorly conditioned"
+            warnings.warn(msg, RankWarning, stacklevel=2)
+
+        if deriv:
+            factor = math.prod((2*k + 1) / scale for k in range(deriv))
+            initial = xp.ones_like(t) * factor
+            basis = _legendre_derivatives(t, polyorder, deriv, initial)
+            A = xp.stack(basis[deriv:], axis=1) / delta**deriv
+            coeffs = coeffs[deriv:, :]
+
+        # Only evaluate each fit at the corresponding end of the window.
+        m = first.shape[1]
+        shape = (half, *xx.shape[1:])
+        left = xp.reshape(A[:half, :] @ coeffs[:, :m], shape)
+        right = xp.reshape(A[-half:, :] @ coeffs[:, m:], shape)
+
+    yy = xp_swapaxes(y, axis, 0, xp)
+    left = xp.astype(left, y.dtype, copy=False)
+    right = xp.astype(right, y.dtype, copy=False)
+    yy = xpx.at(yy, (slice(half), ...)).set(left)
+    yy = xpx.at(yy, (slice(-half, None), ...)).set(right)
+    return xp_swapaxes(yy, axis, 0, xp)
 
 
 def savgol_filter(x, window_length, polyorder, deriv=0, delta=1.0,
