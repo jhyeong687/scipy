@@ -31,6 +31,7 @@
 
 #include "ni_support.h"
 #include "ni_filters.h"
+#include <math.h>
 
 #define BUFFER_SIZE 256000
 
@@ -53,7 +54,7 @@ int NI_Correlate1D(PyArrayObject *input, PyArrayObject *weights,
     if (filter_size & 0x1) {
         symmetric = 1;
         for(ii = 1; ii <= filter_size / 2; ii++) {
-            if (fw[ii + size1] != fw[size1 - ii]) {
+            if (fabs(fw[ii + size1] - fw[size1 - ii]) > 0.0) {
                 symmetric = 0;
                 break;
             }
@@ -61,7 +62,7 @@ int NI_Correlate1D(PyArrayObject *input, PyArrayObject *weights,
         if (symmetric == 0) {
             symmetric = -1;
             for(ii = 1; ii <= filter_size / 2; ii++) {
-                if (fw[size1 + ii] != -fw[size1 - ii]) {
+                if (fabs(fw[size1 + ii] + fw[size1 - ii]) > 0.0) {
                     symmetric = 0;
                     break;
                 }
@@ -184,8 +185,9 @@ int NI_Correlate(PyArrayObject* input, PyArrayObject* weights,
         PyErr_NoMemory();
         goto exit;
     }
+    /* Compare magnitudes so NaNs are still excluded from the footprint. */
     for(jj = 0; jj < fsize; jj++) {
-        if (pw[jj] != 0.0) {
+        if (fabs(pw[jj]) > 0.0) {
             pf[jj] = 1;
             ++filter_size;
         } else {
