@@ -97,6 +97,10 @@ def test_sg_coeffs_trivial(xp, device):
     h = savgol_coeffs(5, 4, pos=1, use='dot', xp=xp, device=device)
     xp_assert_close(h, xp.asarray([0.0, 1, 0, 0, 0], dtype=xp.float64), atol=1e-10)
 
+    h = savgol_coeffs(101, 100, pos=17, xp=xp, device=device)
+    expected = xp.asarray([0.]*83 + [1.] + [0.]*17, dtype=xp.float64, device=device)
+    xp_assert_equal(h, expected)
+
 
 def compare_coeffs_to_alt(window_length, order, xp, device):
     # For the given window_length and order, compare the results
@@ -154,6 +158,9 @@ def test_sg_coeffs_exact(xp, device):
 
 @make_xp_test_case(savgol_coeffs)
 def test_sg_coeffs_deriv(xp, device):
+    with pytest.raises(ValueError, match="deriv"):
+        savgol_coeffs(5, 2, deriv=-1, xp=xp, device=device)
+
     # The data in `x` is a sampled parabola, so using savgol_coeffs with an
     # order 2 or higher polynomial should give exact results.
     i = xp.asarray([-2.0, 0.0, 2.0, 4.0, 6.0], dtype=xp.float64)
@@ -170,6 +177,26 @@ def test_sg_coeffs_deriv(xp, device):
         coeffs2 = savgol_coeffs(5, 3, pos=pos, delta=2.0, use='dot', deriv=2,
                                 xp=xp, device=device)
         xp_assert_close(coeffs2 @ x , d2x[pos], atol=1e-10)
+
+
+@pytest.mark.parametrize("pos", [None, 0, 100, 37.5])
+@pytest.mark.parametrize("deriv", [0, 1, 2])
+@make_xp_test_case(savgol_coeffs)
+def test_sg_coeffs_reproduce_polynomials(pos, deriv, xp, device):
+    # gh-20825: high powers of the sample offsets can cause numerical
+    # rank loss, even when smoothing a constant.
+    coeffs = savgol_coeffs(101, 20, deriv=deriv, delta=0.5, pos=pos,
+                           use="dot", xp=xp, device=device)
+    x = xp.linspace(-1, 1, 101, dtype=xp.float64, device=device)
+    t = 0. if pos is None else (pos - 50) * 0.02
+    samples = xp.stack([xp.ones_like(x), x, x**2, x**20])
+    expected = [[1., t, t**2, t**20],
+                [0., 1., 2*t, 20*t**19],
+                [0., 0., 2., 380*t**18]][deriv]
+    expected = xp.asarray(expected, dtype=xp.float64, device=device)
+    # Adjacent x values differ by 0.02 over a sample spacing of 0.5.
+    expected = expected * (0.02 / 0.5)**deriv
+    xp_assert_close(samples @ coeffs, expected, rtol=1e-10, atol=1e-11)
 
 
 @make_xp_test_case(savgol_coeffs)

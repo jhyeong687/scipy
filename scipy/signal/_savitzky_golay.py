@@ -1,4 +1,5 @@
-from scipy._lib._util import float_factorial
+import math
+
 from scipy._lib._array_api import (array_namespace, xp_compat_namespace,
                                    xp_swapaxes, xp_device)
 import scipy._external.array_api_extra as xpx
@@ -6,6 +7,19 @@ import scipy._external.array_api_extra as xpx
 from scipy.ndimage import convolve1d
 from scipy.signal import _polyutils as _pu
 from ._arraytools import axis_slice
+
+
+def _legendre_derivatives(x, degree, d, initial):
+    """Evaluate the d-th derivatives of P_0, ..., P_degree at x.
+
+    The nonzero terms are proportional to the Gegenbauer polynomials
+    with parameter d + 1/2 (DLMF 18.9.19). Start their three-term
+    recurrence with the supplied value of the d-th derivative of P_d.
+    """
+    values = [0.] * (d + 1) + [initial]
+    for k in range(d, degree):
+        values.append(((2*k + 1)*x*values[-1] - (k + d)*values[-2]) / (k + 1 - d))
+    return values[1:]
 
 
 def savgol_coeffs(window_length, polyorder, deriv=0, delta=1.0, pos=None,
@@ -111,13 +125,12 @@ def savgol_coeffs(window_length, polyorder, deriv=0, delta=1.0, pos=None,
     if polyorder >= window_length:
         raise ValueError("polyorder must be less than window_length.")
 
-    halflen, rem = divmod(window_length, 2)
+    if deriv < 0:
+        raise ValueError("deriv must be nonnegative.")
 
+    center = (window_length - 1) / 2
     if pos is None:
-        if rem == 0:
-            pos = halflen - 0.5
-        else:
-            pos = halflen
+        pos = center
 
     if not (0 <= pos < window_length):
         raise ValueError("pos must be nonnegative and less than "
@@ -132,30 +145,37 @@ def savgol_coeffs(window_length, polyorder, deriv=0, delta=1.0, pos=None,
         coeffs = xp.zeros(window_length, dtype=xp.float64, device=device)
         return coeffs
 
-    # Form the design matrix A. The columns of A are powers of the integers
-    # from -pos to window_length - pos - 1. The powers (i.e., rows) range
-    # from 0 to polyorder. (That is, A is a vandermonde matrix, but not
-    # necessarily square.)
-    x = xp.arange(-pos, window_length - pos, dtype=xp.float64, device=device)
+    # A polynomial interpolating every sample returns that sample exactly
+    # at an integer position. Avoid an ill-conditioned square solve.
+    if deriv == 0 and polyorder == window_length - 1 and pos == int(pos):
+        i = int(pos) if use == "dot" else window_length - 1 - int(pos)
+        coeffs = xp.zeros(window_length, dtype=xp.float64, device=device)
+        return xpx.at(coeffs, i).set(1.)
 
+    # The same polynomial space can be represented by Legendre polynomials
+    # on [-1, 1]. This avoids the ill-conditioned powers of sample offsets.
+    scale = max(center, 1.)
+    x = (xp.arange(window_length, dtype=xp.float64, device=device) - center) / scale
     if use == "conv":
-        # Reverse so that result can be used in a convolution.
         x = xp.flip(x)
+    A = xp.stack(_legendre_derivatives(x, polyorder, 0, xp.ones_like(x)))
 
-    order = xp.reshape(
-        xp.arange(polyorder + 1, dtype=xp.float64, device=device), (-1, 1)
-    )
-    A = x ** order
-
-    # y determines which order derivative is returned.
-    y = xp.zeros(polyorder + 1, dtype=xp.float64, device=device)
-    # The coefficient assigned to y[deriv] scales the result to take into
-    # account the order of the derivative and the sample spacing.
-    y = xpx.at(y, deriv).set(float_factorial(deriv) / (delta ** deriv))
+    # Reproduce the requested derivative at pos for each row. The d-th
+    # derivative of P_d is (2d-1)!!, with a factor 1/scale per derivative
+    # to convert back to sample coordinates.
+    t = (pos - center) / scale
+    initial = math.prod((2*k + 1) / scale for k in range(deriv))
+    values = _legendre_derivatives(t, polyorder, deriv, initial)
+    y = xp.asarray(values, dtype=xp.float64, device=device)
+    if deriv:
+        y = y * (1.0 / delta**deriv)
 
     # Find the least-squares solution of A*c = y
     coeffs, _, _, _ = _pu._lstsq(A, y, xp=xp)
 
+    # Restore the parity of centered filters after roundoff in the solve.
+    if pos == center:
+        coeffs = (coeffs + (-1)**deriv * xp.flip(coeffs)) / 2
     return coeffs
 
 
