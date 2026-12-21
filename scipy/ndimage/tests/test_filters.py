@@ -659,6 +659,17 @@ class TestNdimageFilters:
         y = ndimage.correlate1d(xp.ones(1), xp.ones(5), mode='mirror')
         xp_assert_equal(y, xp.asarray([5.]))
 
+    @pytest.mark.parametrize("func", [make_xp_pytest_param(ndimage.convolve1d),
+                                      make_xp_pytest_param(ndimage.convolve)])
+    @pytest.mark.parametrize("weights", [[0., -2**-60, 0., 2**-60, 0.],
+                                         [-1., 0., 0., 2**-60, 1.]])
+    def test_convolve_small_weights(self, xp, func, weights):
+        # gh-2166: even weights below machine epsilon must appear in the
+        # impulse response, including for nearly (anti)symmetric kernels.
+        impulse = xp.asarray([0., 0., 1., 0., 0.], dtype=xp.float64)
+        weights = xp.asarray(weights, dtype=xp.float64)
+        xp_assert_equal(func(impulse, weights, mode="constant"), weights)
+
     @uses_output_dtype
     @pytest.mark.parametrize('dtype_kernel', complex_types)
     @pytest.mark.parametrize('dtype_input', types)

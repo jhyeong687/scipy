@@ -31,7 +31,6 @@
 
 #include "ni_support.h"
 #include "ni_filters.h"
-#include <math.h>
 
 #define BUFFER_SIZE 256000
 
@@ -54,7 +53,7 @@ int NI_Correlate1D(PyArrayObject *input, PyArrayObject *weights,
     if (filter_size & 0x1) {
         symmetric = 1;
         for(ii = 1; ii <= filter_size / 2; ii++) {
-            if (fabs(fw[ii + size1] - fw[size1 - ii]) > DBL_EPSILON) {
+            if (fw[ii + size1] != fw[size1 - ii]) {
                 symmetric = 0;
                 break;
             }
@@ -62,7 +61,7 @@ int NI_Correlate1D(PyArrayObject *input, PyArrayObject *weights,
         if (symmetric == 0) {
             symmetric = -1;
             for(ii = 1; ii <= filter_size / 2; ii++) {
-                if (fabs(fw[size1 + ii] + fw[size1 - ii]) > DBL_EPSILON) {
+                if (fw[size1 + ii] != -fw[size1 - ii]) {
                     symmetric = 0;
                     break;
                 }
@@ -186,7 +185,7 @@ int NI_Correlate(PyArrayObject* input, PyArrayObject* weights,
         goto exit;
     }
     for(jj = 0; jj < fsize; jj++) {
-        if (fabs(pw[jj]) > DBL_EPSILON) {
+        if (pw[jj] != 0.0) {
             pf[jj] = 1;
             ++filter_size;
         } else {
